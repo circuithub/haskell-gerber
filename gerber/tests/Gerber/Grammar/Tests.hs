@@ -50,6 +50,10 @@ tests =
       mkGolden "deprecated-unit-inch"
     , -- A clockwise arc as its own command, as every X2 writer emits it
       mkGolden "standalone-g02"
+    , -- PADS writes empty words between commands
+      mkGolden "empty-words"
+    , -- G1, G2 and G3 on their own, a legacy spelling of G01, G02 and G03
+      mkGolden "short-g-codes"
     ]
   where
     -- every example is parsed whole and streamed, against the same golden file

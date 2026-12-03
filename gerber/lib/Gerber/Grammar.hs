@@ -14,7 +14,7 @@ module Gerber.Grammar (
 ) where
 
 -- base
-import Control.Applicative (empty, many, optional, some, (<**>), (<|>))
+import Control.Applicative (empty, many, optional, some, (<|>))
 import Control.Monad (guard, void, (<$!>))
 import Data.Char (isDigit)
 import Data.Foldable (asum)
@@ -117,6 +117,14 @@ newlines =
 endOfBlock :: Megaparsec.MonadParsec e StrictText.Text m => m ()
 endOfBlock =
   Megaparsec.char '*' *> newlines
+
+
+{- | Lone @*@s between commands. The specification does not allow an empty word, but
+non-conforming generators such as PADS write them, so we tolerate them.
+-}
+emptyWords :: Megaparsec.MonadParsec e StrictText.Text m => m ()
+emptyWords =
+  Megaparsec.skipMany endOfBlock
 
 
 format :: Megaparsec.MonadParsec e StrictText.Text m => m Gerber.Format
@@ -235,7 +243,7 @@ g01 :: Megaparsec.MonadParsec e StrictText.Text m => m Gerber.Command
 g01 =
   Megaparsec.label "G01" $
     Gerber.G01
-      <$ Megaparsec.string "G01"
+      <$ (Megaparsec.string "G01" <|> Megaparsec.string "G1")
       <* endOfBlock
 
 
@@ -243,7 +251,7 @@ g02 :: Megaparsec.MonadParsec e StrictText.Text m => m Gerber.Command
 g02 =
   Megaparsec.label "G02" $
     Gerber.G02
-      <$ Megaparsec.string "G02"
+      <$ (Megaparsec.string "G02" <|> Megaparsec.string "G2")
       <* endOfBlock
 
 
@@ -251,7 +259,7 @@ g03 :: Megaparsec.MonadParsec e StrictText.Text m => m Gerber.Command
 g03 =
   Megaparsec.label "G03" $
     Gerber.G03
-      <$ Megaparsec.string "G03"
+      <$ (Megaparsec.string "G03" <|> Megaparsec.string "G3")
       <* endOfBlock
 
 
@@ -390,18 +398,21 @@ stepRepeat =
 
 
 {- | A D01, D02 or D03 operation. The coordinates are parsed once and the
-D-code after them picks the operation; without one it is a D01.
+D-code after them picks the operation; without one it is a D01, which needs
+at least one coordinate.
 -}
 operation :: Megaparsec.MonadParsec e StrictText.Text m => m Gerber.Command
 operation =
-  Megaparsec.label "D01, D02 or D03" $
-    movement
-      <**> asum
+  Megaparsec.label "D01, D02 or D03" $ do
+    to <- movement
+    code <-
+      asum
         [ Gerber.D02 <$ (Megaparsec.string "D02" <|> Megaparsec.string "D2")
         , Gerber.D03 <$ (Megaparsec.string "D03" <|> Megaparsec.string "D3")
-        , Gerber.D01 <$ optional (Megaparsec.string "D01" <|> Megaparsec.string "D1")
+        , Gerber.D01 <$ (Megaparsec.string "D01" <|> Megaparsec.string "D1")
+        , Gerber.D01 <$ guard (to /= Gerber.Movement Nothing Nothing Nothing Nothing)
         ]
-      <* endOfBlock
+    code to <$ endOfBlock
 
 
 am :: forall e m. Megaparsec.MonadParsec e StrictText.Text m => m Gerber.Command
@@ -1209,8 +1220,8 @@ gerberFile :: Megaparsec.MonadParsec Void StrictText.Text m => m [Gerber.Command
 gerberFile =
   snoc
     <$> ( concat
-            <$ many endOfBlock
-            <*> many (commands <|> some extendedCommands)
+            <$ emptyWords
+            <*> many ((commands <|> some extendedCommands) <* emptyWords)
         )
     <*> m02
     <* Megaparsec.eof
@@ -1234,7 +1245,7 @@ foldGerber ::
   StrictText.Text ->
   Either (Megaparsec.ParseErrorBundle StrictText.Text Void) a
 foldGerber (Fold.Fold step begin done) input =
-  go begin . fst =<< run (many endOfBlock) initial
+  go begin . fst =<< run emptyWords initial
   where
     initial =
       Megaparsec.State
@@ -1260,7 +1271,7 @@ foldGerber (Fold.Fold step begin done) input =
 
     -- as 'gerberFile', a block at a time so a long run of blocks is never held: command blocks until the
     -- closing M02 and the end of input
-    next = Left <$> (m02 <* Megaparsec.eof) <|> Right <$> ((pure <$> command) <|> deprecated <|> (pure <$> extendedCommands))
+    next = Left <$> (m02 <* Megaparsec.eof) <|> Right <$> ((pure <$> command) <|> deprecated <|> (pure <$> extendedCommands)) <* emptyWords
 
     go !accumulator state =
       run next state >>= \case

@@ -1,0 +1,58 @@
+[ FS
+    PadLeading
+    Format { integerPositions = 2 , decimalPositions = 6 }
+    Format { integerPositions = 2 , decimalPositions = 6 }
+, MO MM
+, AD
+    10
+    (Circle
+       CircleModifiers { diameter = 0.1 , circleHoleDiameter = Nothing })
+, D 10
+, D02
+    Movement
+      { x = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , y = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , i = Nothing
+      , j = Nothing
+      }
+, G03
+, D01
+    Movement
+      { x =
+          Just
+            EncodedDecimal
+              { negative = False , digits = [ 1 , 0 , 0 , 0 , 0 , 0 , 0 ] }
+      , y =
+          Just
+            EncodedDecimal
+              { negative = False , digits = [ 1 , 0 , 0 , 0 , 0 , 0 , 0 ] }
+      , i =
+          Just
+            EncodedDecimal
+              { negative = False , digits = [ 1 , 0 , 0 , 0 , 0 , 0 , 0 ] }
+      , j = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      }
+, G02
+, D01
+    Movement
+      { x =
+          Just
+            EncodedDecimal
+              { negative = False , digits = [ 2 , 0 , 0 , 0 , 0 , 0 , 0 ] }
+      , y = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , i = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , j =
+          Just
+            EncodedDecimal
+              { negative = True , digits = [ 1 , 0 , 0 , 0 , 0 , 0 , 0 ] }
+      }
+, G01
+, D01
+    Movement
+      { x = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , y = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , i = Nothing
+      , j = Nothing
+      }
+, M02
+]

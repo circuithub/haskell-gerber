@@ -1,0 +1,22 @@
+*
+*
+G04 Empty words between commands, as PADS writes them*
+*
+%MOIN*%
+*
+%FSLAX35Y35*%
+*
+%ADD010C,0.001*%
+%ADD012C,0.005*%
+*
+*
+%LPD*%
+*
+G54D10*
+G01X0Y0D02*
+X100000Y0D01*
+*
+G54D12*
+X100000Y100000D03*
+X0Y0D02*
+M02*

@@ -1,0 +1,59 @@
+[ G04 " Empty words between commands, as PADS writes them"
+, MO IN
+, FS
+    PadLeading
+    Format { integerPositions = 3 , decimalPositions = 5 }
+    Format { integerPositions = 3 , decimalPositions = 5 }
+, AD
+    10
+    (Circle
+       CircleModifiers
+         { diameter = 1.0e-3 , circleHoleDiameter = Nothing })
+, AD
+    12
+    (Circle
+       CircleModifiers
+         { diameter = 5.0e-3 , circleHoleDiameter = Nothing })
+, LP Dark
+, D 10
+, G01
+, D02
+    Movement
+      { x = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , y = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , i = Nothing
+      , j = Nothing
+      }
+, D01
+    Movement
+      { x =
+          Just
+            EncodedDecimal
+              { negative = False , digits = [ 1 , 0 , 0 , 0 , 0 , 0 ] }
+      , y = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , i = Nothing
+      , j = Nothing
+      }
+, D 12
+, D03
+    Movement
+      { x =
+          Just
+            EncodedDecimal
+              { negative = False , digits = [ 1 , 0 , 0 , 0 , 0 , 0 ] }
+      , y =
+          Just
+            EncodedDecimal
+              { negative = False , digits = [ 1 , 0 , 0 , 0 , 0 , 0 ] }
+      , i = Nothing
+      , j = Nothing
+      }
+, D02
+    Movement
+      { x = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , y = Just EncodedDecimal { negative = False , digits = [ 0 ] }
+      , i = Nothing
+      , j = Nothing
+      }
+, M02
+]

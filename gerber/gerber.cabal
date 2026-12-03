@@ -1,6 +1,6 @@
 cabal-version:      2.4
 name:               gerber
-version:            0.7.1.0
+version:            0.8.0.0
 license:            MIT
 license-file:       LICENSE
 author:             Oliver Charles
@@ -39,6 +39,7 @@ library
     Gerber.EncodedDecimal
     Gerber.Evaluate
     Gerber.Evaluate.Edge
+    Gerber.Evaluate.Failure
     Gerber.Evaluate.GraphicsState
     Gerber.Evaluate.GraphicsState.ApertureEntry
     Gerber.Evaluate.GraphicsState.InterpolationMode
@@ -106,6 +107,7 @@ test-suite tests
   default-language: Haskell2010
   other-modules:
     Gerber.Evaluate.GraphicsState.StackStream.Tests
+    Gerber.Evaluate.Tests
     Gerber.Grammar.Tests
 
   ghc-options:      -Wall

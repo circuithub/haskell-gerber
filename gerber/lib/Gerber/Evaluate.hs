@@ -8,17 +8,21 @@
 module Gerber.Evaluate (
   Evaluator (..),
   evaluate,
+  EvaluationError (..),
+  EvaluationFailure (..),
+  describeEvaluationError,
 ) where
 
 -- base
 import Control.Monad ((<=<))
+import Data.Bifunctor (first)
 import Data.Foldable (toList)
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Monoid (Dual (..), First (..), getLast)
-import GHC.Stack (HasCallStack)
 
 -- containers
 import qualified Data.IntMap.Strict as IntMap
+import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as Map
 
 -- foldl
@@ -30,6 +34,7 @@ import qualified Gerber.Command as Command
 import qualified Gerber.DCodeNumber as DCodeNumber
 import qualified Gerber.EncodedDecimal as EncodedDecimal
 import qualified Gerber.Evaluate.Edge as Edge
+import Gerber.Evaluate.Failure (EvaluationError (..), EvaluationFailure (..), describeEvaluationError)
 import qualified Gerber.Evaluate.GraphicsState as GraphicsState
 import qualified Gerber.Evaluate.GraphicsState.ApertureEntry as ApertureEntry
 import qualified Gerber.Evaluate.GraphicsState.InterpolationMode as InterpolationMode
@@ -50,7 +55,6 @@ import Control.Monad.State hiding (state)
 
 -- text
 import Data.Text (Text)
-import qualified Data.Text as Text
 
 
 data Evaluator m = Evaluator
@@ -88,28 +92,42 @@ data Evaluator m = Evaluator
   , mirror :: Mirroring.Mirroring -> m -> m
   , rotate :: Double -> m -> m
   , scale :: Double -> m -> m
+  -- ^ The factor is always above 0
   }
 
 
-evaluate :: Monoid m => Evaluator m -> Fold.Fold Command.Command m
-evaluate = evaluate' GraphicsState.initialGraphicsState
+{- | The drawing of a gerber's commands, or the first command that could not be evaluated. The
+commands after it are not evaluated.
+-}
+evaluate :: Monoid m => Evaluator m -> Fold.Fold Command.Command (Either EvaluationError m)
+evaluate = evaluate' IntSet.empty GraphicsState.initialGraphicsState
 
 
-evaluate' :: Monoid m => GraphicsState.GraphicsState m -> Evaluator m -> Fold.Fold Command.Command m
-evaluate' initialStatue evaluator =
+-- Strict, so a long gerber builds no chains of thunks.
+data Progress m
+  = Evaluating !Int !m !(GraphicsState.GraphicsState m)
+  | Failed !EvaluationError
+
+
+-- | Folds with the codes of the block apertures being flashed, which a command inside them may not flash again.
+evaluate' :: Monoid m => IntSet.IntSet -> GraphicsState.GraphicsState m -> Evaluator m -> Fold.Fold Command.Command (Either EvaluationError m)
+evaluate' flashing initialState evaluator =
   Fold.Fold
-    -- Both are forced so a long gerber builds no chains of thunks.
-    ( \(drawing, state) command ->
-        let
-          (d, s) =
-            step evaluator state command
-          !drawing' = d <> drawing
-          !state' = state <> s
-         in
-          (drawing', state')
+    ( \progress command -> case progress of
+        Failed _ ->
+          progress
+        Evaluating number drawing state ->
+          case step flashing evaluator state command of
+            Left failure ->
+              Failed EvaluationError{commandNumber = number, command, failure}
+            Right (d, s) ->
+              Evaluating (number + 1) (d <> drawing) (state <> s)
     )
-    (mempty, initialStatue)
-    fst
+    (Evaluating 1 mempty initialState)
+    ( \case
+        Failed failure -> Left failure
+        Evaluating _ drawing _ -> Right drawing
+    )
 
 
 strictPoint :: (Double, Double) -> (Double, Double)
@@ -141,34 +159,41 @@ hasOffset to =
 step ::
   forall m.
   Monoid m =>
+  IntSet.IntSet ->
   Evaluator m ->
   GraphicsState.GraphicsState m ->
   Command.Command ->
-  (m, GraphicsState.GraphicsState m)
-step evaluator state
+  Either EvaluationFailure (m, GraphicsState.GraphicsState m)
+step flashing evaluator state
   | not (StackStream.null (GraphicsState.blockApertureStack state)) = \command ->
       case command of
         Command.AB a ->
-          abStart a
+          pure (abStart a)
         Command.AB_End ->
           abEnd
         _ ->
-          ( mempty
-          , mempty{GraphicsState.blockApertureStack = StackStream.add command}
-          )
+          pure
+            ( mempty
+            , mempty{GraphicsState.blockApertureStack = StackStream.add command}
+            )
   | otherwise = \case
       Command.FS padding xfmt yfmt ->
-        ( mempty
-        , mempty{GraphicsState.coordinateSystem = pure (padding, xfmt, yfmt)}
-        )
-      Command.AD (DCodeNumber.DCodeNumber n) def ->
+        pure
+          ( mempty
+          , mempty{GraphicsState.coordinateSystem = pure (padding, xfmt, yfmt)}
+          )
+      Command.AD (DCodeNumber.DCodeNumber n) def -> do
+        unit <- units state
         let
+          inMM =
+            inMillimetres unit
+
           scaleRectParams params =
             params
               { ApertureDefinition.width =
-                  toMM state (ApertureDefinition.width params)
+                  inMM (ApertureDefinition.width params)
               , ApertureDefinition.height =
-                  toMM state (ApertureDefinition.height params)
+                  inMM (ApertureDefinition.height params)
               }
 
           defInMM =
@@ -177,7 +202,7 @@ step evaluator state
                 ApertureDefinition.Circle
                   params
                     { ApertureDefinition.diameter =
-                        toMM state (ApertureDefinition.diameter params)
+                        inMM (ApertureDefinition.diameter params)
                     }
               ApertureDefinition.Rectangle params ->
                 ApertureDefinition.Rectangle (scaleRectParams params)
@@ -187,50 +212,49 @@ step evaluator state
                 ApertureDefinition.Polygon
                   params
                     { ApertureDefinition.outerDiameter =
-                        toMM state (ApertureDefinition.outerDiameter params)
+                        inMM (ApertureDefinition.outerDiameter params)
                     , ApertureDefinition.rotation =
-                        toMM state <$> ApertureDefinition.rotation params
+                        inMM <$> ApertureDefinition.rotation params
                     , ApertureDefinition.polygonHoleDiameter =
-                        toMM state <$> ApertureDefinition.polygonHoleDiameter params
+                        inMM <$> ApertureDefinition.polygonHoleDiameter params
                     }
-         in
+        pure
           ( mempty
           , mempty
               { GraphicsState.apertureDictionary = IntMap.singleton n (ApertureEntry.BasicAperture defInMM)
               }
           )
-      Command.MacroAD (DCodeNumber.DCodeNumber n) name arguments ->
-        let
-          prim = lookupEvalMacroInMM state name arguments
-         in
+      Command.MacroAD (DCodeNumber.DCodeNumber n) name arguments -> do
+        prim <- lookupEvalMacroInMM state name arguments
+        pure
           ( mempty
           , mempty
               { GraphicsState.apertureDictionary = IntMap.singleton n (ApertureEntry.MacroAperture prim)
               }
           )
       Command.D n ->
-        ( mempty
-        , mempty{GraphicsState.currentAperture = pure n}
-        )
+        pure
+          ( mempty
+          , mempty{GraphicsState.currentAperture = pure n}
+          )
       Command.G04 _ ->
-        mempty
-      Command.MO units ->
-        ( mempty
-        , mempty{GraphicsState.unit = pure units}
-        )
+        pure mempty
+      Command.MO unit ->
+        pure
+          ( mempty
+          , mempty{GraphicsState.unit = pure unit}
+          )
       Command.LP polarity ->
-        (mempty, mempty{GraphicsState.polarity = pure polarity})
+        pure (mempty, mempty{GraphicsState.polarity = pure polarity})
       Command.D01 to
-        | inRegion state ->
+        | inRegion state -> do
+            (newPoint, offset) <- moveTo state to
             let
-              (newPoint, offset) =
-                moveTo state to
-
               -- See Note [Interpolation mode reset after arc commands inside a region]
               interp
                 | hasOffset to = currentInterpolationMode state
                 | otherwise = InterpolationMode.Linear
-             in
+            pure
               ( mempty
               , mempty
                   { GraphicsState.currentContour =
@@ -266,63 +290,61 @@ step evaluator state
                       pure newPoint
                   }
               )
-      Command.D01 to | otherwise -> drawToImageOrStepRepeat $
-        case currentAperture state of
-          ApertureEntry.MacroAperture _ ->
-            mempty
-          ApertureEntry.BlockAperture _ ->
-            mempty
-          ApertureEntry.BasicAperture apertureDefinition ->
-            let
-              -- See Note [Interpolation mode reset after arc commands inside a region]
-              interp
-                | hasOffset to = currentInterpolationMode state
-                | otherwise = InterpolationMode.Linear
+      Command.D01 to | otherwise -> do
+        (_, aperture) <- currentAperture state
+        (newPoint, offset) <- moveTo state to
+        pure . drawToImageOrStepRepeat $
+          case aperture of
+            ApertureEntry.MacroAperture _ ->
+              mempty
+            ApertureEntry.BlockAperture _ ->
+              mempty
+            ApertureEntry.BasicAperture apertureDefinition ->
+              let
+                -- See Note [Interpolation mode reset after arc commands inside a region]
+                interp
+                  | hasOffset to = currentInterpolationMode state
+                  | otherwise = InterpolationMode.Linear
 
-              (newPoint, offset) =
-                moveTo state to
+                polarity =
+                  currentPolarity state
 
-              polarity =
-                currentPolarity state
+                currentPoint =
+                  getCurrentPoint state
 
-              currentPoint =
-                getCurrentPoint state
-
-              center =
-                let
-                  (dx, dy) =
-                    offset
-                 in
-                  (fst currentPoint + dx, snd currentPoint + dy)
-             in
-              ( case interp of
-                  InterpolationMode.Linear ->
-                    line
-                      evaluator
-                      polarity
-                      apertureDefinition
-                      currentPoint
-                      newPoint
-                  InterpolationMode.CircularCW ->
-                    arc evaluator polarity apertureDefinition newPoint center currentPoint
-                  InterpolationMode.CircularCCW ->
-                    arc evaluator polarity apertureDefinition currentPoint center newPoint
-              , mempty{GraphicsState.currentPoint = pure newPoint}
-              )
+                center =
+                  let
+                    (dx, dy) =
+                      offset
+                   in
+                    (fst currentPoint + dx, snd currentPoint + dy)
+               in
+                ( case interp of
+                    InterpolationMode.Linear ->
+                      line
+                        evaluator
+                        polarity
+                        apertureDefinition
+                        currentPoint
+                        newPoint
+                    InterpolationMode.CircularCW ->
+                      arc evaluator polarity apertureDefinition newPoint center currentPoint
+                    InterpolationMode.CircularCCW ->
+                      arc evaluator polarity apertureDefinition currentPoint center newPoint
+                , mempty{GraphicsState.currentPoint = pure newPoint}
+                )
       Command.D02 to
-        | inRegion state ->
+        | inRegion state -> do
+            (newPoint, _) <- moveTo state to
             let
-              (newPoint, _) =
-                moveTo state to
-
               polarity =
                 currentPolarity state
-             in
+            pure
               ( case unDelete (GraphicsState.currentContour state) of
                   (First (Just start), edges) ->
                     fillRegion evaluator polarity start (toList edges)
                   _ ->
-                    error "Region finished without any edges"
+                    mempty
               , mempty
                   { GraphicsState.currentContour =
                       deleteR <> toDeletable (pure newPoint, mempty)
@@ -330,78 +352,72 @@ step evaluator state
                       pure newPoint
                   }
               )
-      Command.D02 to ->
-        drawToImageOrStepRepeat $
-          let
-            (newPoint, _) =
-              moveTo state to
-           in
-            ( mempty
-            , mempty{GraphicsState.currentPoint = pure newPoint}
-            )
-      Command.D03 to ->
-        drawToImageOrStepRepeat $
-          let
-            (newPoint, _) =
-              moveTo state to
+      Command.D02 to -> do
+        (newPoint, _) <- moveTo state to
+        pure . drawToImageOrStepRepeat $
+          ( mempty
+          , mempty{GraphicsState.currentPoint = pure newPoint}
+          )
+      Command.D03 to -> do
+        (newPoint, _) <- moveTo state to
+        (code@(DCodeNumber.DCodeNumber codeNumber), aperture) <- currentAperture state
+        let
+          polarity =
+            currentPolarity state
 
-            apertureDefinition =
-              currentAperture state
+          transform = applyTranslation . applyRotation . applyMirror . applyScale
+            where
+              applyScale = maybe id (scale evaluator) (getLast (GraphicsState.scale state))
 
-            polarity =
-              currentPolarity state
+              applyMirror = maybe id (mirror evaluator) (getLast (GraphicsState.mirror state))
 
-            transform = applyTranslation . applyRotation . applyMirror . applyScale
-              where
-                applyScale = maybe id (scale evaluator) (getLast (GraphicsState.scale state))
+              applyRotation = maybe id (rotate evaluator) (getLast (GraphicsState.rotate state))
 
-                applyMirror = maybe id (mirror evaluator) (getLast (GraphicsState.mirror state))
+              applyTranslation = uncurry (translate evaluator) newPoint
+        drawing <-
+          case aperture of
+            ApertureEntry.BasicAperture a ->
+              pure (flash evaluator polarity a)
+            ApertureEntry.MacroAperture a ->
+              pure (flashMacro evaluator polarity a)
+            ApertureEntry.BlockAperture _
+              | IntSet.member codeNumber flashing ->
+                  Left (BlockApertureFlashesItself code)
+            ApertureEntry.BlockAperture commands ->
+              -- From the specification section 4.6.1
+              --
+              -- If the polarity is dark (LPD) when the block is flashed then the block aperture is inserted as is. If
+              -- the polarity is clear (LPC) then the polarity of all objects in the block is toggled (clear becomes
+              -- dark, and dark becomes clear). This toggle propagates through all nesting levels.
+              let commands'
+                    | currentPolarity_ == Just Polarity.Clear = map flipPolarity commands
+                    | otherwise = commands
 
-                applyRotation = maybe id (rotate evaluator) (getLast (GraphicsState.rotate state))
+                  currentPolarity_ = getLast (GraphicsState.polarity state)
 
-                applyTranslation = uncurry (translate evaluator) newPoint
-
-            drawing' =
-              transform $
-                case apertureDefinition of
-                  ApertureEntry.BasicAperture a ->
-                    flash evaluator polarity a
-                  ApertureEntry.MacroAperture a ->
-                    flashMacro evaluator polarity a
-                  ApertureEntry.BlockAperture commands ->
-                    -- From the specification section 4.6.1
-                    --
-                    -- If the polarity is dark (LPD) when the block is flashed then the block aperture is inserted as is. If
-                    -- the polarity is clear (LPC) then the polarity of all objects in the block is toggled (clear becomes
-                    -- dark, and dark becomes clear). This toggle propagates through all nesting levels.
-                    let commands'
-                          | currentPolarity_ == Just Polarity.Clear = map flipPolarity commands
-                          | otherwise = commands
-
-                        currentPolarity_ = getLast (GraphicsState.polarity state)
-
-                        flipPolarity = \case
-                          Command.LP Polarity.Dark ->
-                            Command.LP Polarity.Clear
-                          Command.LP Polarity.Clear ->
-                            Command.LP Polarity.Dark
-                          a -> a
-                     in Fold.fold (evaluate' state evaluator) commands'
-           in
-            ( drawing'
-            , mempty{GraphicsState.currentPoint = pure newPoint}
-            )
+                  flipPolarity = \case
+                    Command.LP Polarity.Dark ->
+                      Command.LP Polarity.Clear
+                    Command.LP Polarity.Clear ->
+                      Command.LP Polarity.Dark
+                    a -> a
+               in first (InBlockAperture code) (Fold.fold (evaluate' (IntSet.insert codeNumber flashing) state evaluator) commands')
+        pure . drawToImageOrStepRepeat $
+          ( transform drawing
+          , mempty{GraphicsState.currentPoint = pure newPoint}
+          )
       Command.G36 ->
-        ( mempty
-        , mempty
-            { GraphicsState.inRegion =
-                pure True
-            , GraphicsState.currentContour =
-                deleteR <> toDeletable (pure (getCurrentPoint state), mempty)
-            }
-        )
+        pure
+          ( mempty
+          , mempty
+              { GraphicsState.inRegion =
+                  pure True
+              , GraphicsState.currentContour =
+                  deleteR <> toDeletable (pure (getCurrentPoint state), mempty)
+              }
+          )
       Command.G37{} ->
-        drawToImageOrStepRepeat $
+        pure . drawToImageOrStepRepeat $
           let
             polarity =
               currentPolarity state
@@ -416,39 +432,44 @@ step evaluator state
                 }
             )
       Command.G74{} ->
-        mempty
+        pure mempty
       Command.G75{} ->
-        mempty
+        pure mempty
       Command.G01 ->
-        ( mempty
-        , mempty
-            { GraphicsState.interpolationMode = pure InterpolationMode.Linear
-            }
-        )
+        pure
+          ( mempty
+          , mempty
+              { GraphicsState.interpolationMode = pure InterpolationMode.Linear
+              }
+          )
       Command.G02 ->
-        ( mempty
-        , mempty
-            { GraphicsState.interpolationMode = pure InterpolationMode.CircularCW
-            }
-        )
+        pure
+          ( mempty
+          , mempty
+              { GraphicsState.interpolationMode = pure InterpolationMode.CircularCW
+              }
+          )
       Command.G03 ->
-        ( mempty
-        , mempty
-            { GraphicsState.interpolationMode = pure InterpolationMode.CircularCCW
-            }
-        )
+        pure
+          ( mempty
+          , mempty
+              { GraphicsState.interpolationMode = pure InterpolationMode.CircularCCW
+              }
+          )
       Command.G70 ->
-        (mempty, mempty{GraphicsState.unit = pure Unit.IN})
+        pure (mempty, mempty{GraphicsState.unit = pure Unit.IN})
       Command.G71 ->
-        (mempty, mempty{GraphicsState.unit = pure Unit.MM})
-      Command.OF (Just 0) (Just 0) ->
-        mempty
+        pure (mempty, mempty{GraphicsState.unit = pure Unit.MM})
+      Command.OF a b
+        | fromMaybe 0 a == 0 && fromMaybe 0 b == 0 ->
+            pure mempty
       Command.AM name definition ->
-        ( mempty
-        , (mempty @(GraphicsState.GraphicsState m))
-            { GraphicsState.macroDictionary = Map.singleton name definition
-            }
-        )
+        pure
+          ( mempty
+          , (mempty @(GraphicsState.GraphicsState m))
+              { GraphicsState.macroDictionary = Map.singleton name definition
+              }
+          )
       Command.SR movement ->
         flushSR
           ( mempty
@@ -466,48 +487,55 @@ step evaluator state
       Command.M02 ->
         flushSR mempty
       Command.SF ->
-        mempty
+        pure mempty
       Command.MI ->
-        mempty
+        pure mempty
       Command.AB a ->
-        abStart a
+        pure (abStart a)
       Command.AB_End ->
         abEnd
       Command.LM a ->
-        ( mempty
-        , mempty{GraphicsState.mirror = pure a}
-        )
+        pure
+          ( mempty
+          , mempty{GraphicsState.mirror = pure a}
+          )
+      Command.LS a
+        | a <= 0 ->
+            -- the specification requires a scale above 0, and a zero scale cannot be inverted
+            Left (ScaleNotPositive a)
       Command.LS a ->
-        ( mempty
-        , mempty{GraphicsState.scale = pure a}
-        )
+        pure
+          ( mempty
+          , mempty{GraphicsState.scale = pure a}
+          )
       Command.LR a ->
-        ( mempty
-        , mempty{GraphicsState.rotate = pure a}
-        )
+        pure
+          ( mempty
+          , mempty{GraphicsState.rotate = pure a}
+          )
       Command.TF _ ->
         -- Non graphics affecting meta information
-        mempty
+        pure mempty
       Command.TA _ ->
         -- Non graphics affecting meta information
-        mempty
+        pure mempty
       Command.TO _ _ ->
         -- Non graphics affecting meta information
-        mempty
+        pure mempty
       Command.TD _ ->
         -- TODO: This command clears out data from the aperture and object dictionaries
         -- Non graphics affecting meta information
-        mempty
+        pure mempty
       Command.LN _ ->
         -- Non graphics affecting meta information
-        mempty
+        pure mempty
       Command.OF _ _ ->
         -- From the specification section 7.1.8
-        error "Unsupported command. The OF command is deprecated since revision I1 from December 2012."
+        Left OffsetUnsupported
       Command.Deprecated (Command.IN _) ->
-        mempty
+        pure mempty
       Command.Deprecated (Command.IP{}) ->
-        mempty
+        pure mempty
   where
     abStart a =
       ( mempty
@@ -517,46 +545,45 @@ step evaluator state
     abEnd =
       case StackStream.top (GraphicsState.blockApertureStack state) of
         Nothing ->
-          error "unbalanced aperture block start and end"
+          Left BlockApertureEndWithoutStart
         Just (DCodeNumber.DCodeNumber apertureId, commands) ->
-          ( mempty
-          , mempty
-              { GraphicsState.apertureDictionary = IntMap.singleton apertureId (ApertureEntry.BlockAperture commands)
-              , GraphicsState.blockApertureStack = StackStream.pop
-              }
-          )
+          pure
+            ( mempty
+            , mempty
+                { GraphicsState.apertureDictionary = IntMap.singleton apertureId (ApertureEntry.BlockAperture commands)
+                , GraphicsState.blockApertureStack = StackStream.pop
+                }
+            )
 
-    flushSR =
-      let
-        close =
-          case unDelete (GraphicsState.stepRepeat state) of
-            (First (Just movement), Dual drawing) ->
-              let
-                StepRepeat.StepRepeat{xRepeats, yRepeats, xStep, yStep} =
-                  movement
-               in
-                ( mconcat
-                    ( do
-                        xi <-
-                          [1 .. xRepeats]
+    flushSR next =
+      case unDelete (GraphicsState.stepRepeat state) of
+        (First (Just movement), Dual drawing) -> do
+          unit <- units state
+          let
+            StepRepeat.StepRepeat{xRepeats, yRepeats, xStep, yStep} =
+              movement
+          pure
+            ( mconcat
+                ( do
+                    xi <-
+                      [1 .. xRepeats]
 
-                        yi <-
-                          [1 .. yRepeats]
+                    yi <-
+                      [1 .. yRepeats]
 
-                        return
-                          ( translate
-                              evaluator
-                              (fromIntegral (xi - 1) * toMM state xStep)
-                              (fromIntegral (yi - 1) * toMM state yStep)
-                              drawing
-                          )
-                    )
-                , mempty
+                    return
+                      ( translate
+                          evaluator
+                          (fromIntegral (xi - 1) * inMillimetres unit xStep)
+                          (fromIntegral (yi - 1) * inMillimetres unit yStep)
+                          drawing
+                      )
                 )
-            _ ->
-              mempty
-       in
-        mappend close
+                <> fst next
+            , snd next
+            )
+        _ ->
+          pure next
 
     drawToImageOrStepRepeat (drawing, stateChange) =
       case unDelete (GraphicsState.stepRepeat state) of
@@ -571,21 +598,19 @@ step evaluator state
 moveTo ::
   GraphicsState.GraphicsState m ->
   Movement.Movement ->
-  ((Double, Double), (Double, Double))
-moveTo state to =
+  Either EvaluationFailure ((Double, Double), (Double, Double))
+moveTo state to = do
+  (padding, xCoordinateSystem, yCoordinateSystem) <-
+    maybe (Left CoordinateFormatNotSet) pure (getFirst (GraphicsState.coordinateSystem state))
+  unit <- units state
   let
     currentPoint =
       getCurrentPoint state
 
-    (padding, xCoordinateSystem, yCoordinateSystem) =
-      fromMaybe
-        (error "Coordinate system undefined")
-        (getFirst (GraphicsState.coordinateSystem state))
-
     decodeCoordElement :: Format.Format -> EncodedDecimal.EncodedDecimal -> Double
     decodeCoordElement fmt =
-      toMM state . EncodedDecimal.decodeEncodedDecimal padding fmt
-   in
+      inMillimetres unit . EncodedDecimal.decodeEncodedDecimal padding fmt
+  pure
     (
       ( maybe
           (fst currentPoint)
@@ -609,44 +634,48 @@ moveTo state to =
     )
 
 
+-- The initial graphics state sets the current point and the polarity, and no command unsets them.
 getCurrentPoint :: GraphicsState.GraphicsState m -> (Double, Double)
 getCurrentPoint state =
-  fromMaybe
-    (error "Current point undefined")
-    (getLast (GraphicsState.currentPoint state))
+  fromMaybe (0, 0) (getLast (GraphicsState.currentPoint state))
 
 
-toMM :: Fractional a => GraphicsState.GraphicsState m -> a -> a
-toMM state x =
-  let
-    unit =
-      fromMaybe
-        (error "Units not set")
-        (getFirst (GraphicsState.unit state))
-   in
-    case unit of
-      Unit.MM ->
-        x
-      Unit.IN ->
-        x * 25.4
+units :: GraphicsState.GraphicsState m -> Either EvaluationFailure Unit.Unit
+units state =
+  maybe (Left UnitsNotSet) pure (getFirst (GraphicsState.unit state))
 
 
-lookupEvalMacroInMM :: HasCallStack => GraphicsState.GraphicsState m -> Text -> [Double] -> [MacroDefinition.Primitive MacroDefinition.Exposure Double]
-lookupEvalMacroInMM state name arguments = catMaybes $ evalState (traverse go content) initialState
+inMillimetres :: Fractional a => Unit.Unit -> a -> a
+inMillimetres unit x =
+  case unit of
+    Unit.MM ->
+      x
+    Unit.IN ->
+      x * 25.4
+
+
+lookupEvalMacroInMM ::
+  GraphicsState.GraphicsState m ->
+  Text ->
+  [Double] ->
+  Either EvaluationFailure [MacroDefinition.Primitive MacroDefinition.Exposure Double]
+lookupEvalMacroInMM state name arguments = do
+  content <- maybe (Left (MacroNotDefined name)) pure (Map.lookup name (GraphicsState.macroDictionary state))
+  unit <- units state
+  pure (evalMacroInMM unit content arguments)
+
+
+evalMacroInMM ::
+  Unit.Unit ->
+  [MacroDefinition.Definition MacroDefinition.Modifier MacroDefinition.Modifier] ->
+  [Double] ->
+  [MacroDefinition.Primitive MacroDefinition.Exposure Double]
+evalMacroInMM unit content arguments = catMaybes $ evalState (traverse go content) initialState
   where
-    name' = Text.unpack name
-
-    content :: [MacroDefinition.Definition MacroDefinition.Modifier MacroDefinition.Modifier]
-    content =
-      fromMaybe
-        (error ("Macro definition not found: " ++ name'))
-        (Map.lookup name (GraphicsState.macroDictionary state))
-
     initialState :: IntMap.IntMap Double
     initialState = IntMap.fromList $ zip [1 ..] arguments
 
     go ::
-      HasCallStack =>
       MacroDefinition.Definition MacroDefinition.Modifier MacroDefinition.Modifier ->
       State (IntMap.IntMap Double) (Maybe (MacroDefinition.Primitive MacroDefinition.Exposure Double))
     go = \case
@@ -662,7 +691,6 @@ lookupEvalMacroInMM state name arguments = catMaybes $ evalState (traverse go co
         pure Nothing
       where
         determineExposure ::
-          HasCallStack =>
           MacroDefinition.Primitive MacroDefinition.Modifier Double ->
           State (IntMap.IntMap Double) (MacroDefinition.Primitive MacroDefinition.Exposure Double)
         determineExposure = \case
@@ -693,26 +721,29 @@ lookupEvalMacroInMM state name arguments = catMaybes $ evalState (traverse go co
         coordinatesToMM :: MacroDefinition.Primitive a Double -> MacroDefinition.Primitive a Double
         coordinatesToMM = \case
           MacroDefinition.Circle a ->
-            MacroDefinition.Circle (toMM state <$> a){MacroDefinition.circleRotation = MacroDefinition.circleRotation a}
+            MacroDefinition.Circle (inMM <$> a){MacroDefinition.circleRotation = MacroDefinition.circleRotation a}
           MacroDefinition.VectorLine a ->
-            MacroDefinition.VectorLine (toMM state <$> a){MacroDefinition.vectorLineRotation = MacroDefinition.vectorLineRotation a}
+            MacroDefinition.VectorLine (inMM <$> a){MacroDefinition.vectorLineRotation = MacroDefinition.vectorLineRotation a}
           MacroDefinition.CenterLine a ->
-            MacroDefinition.CenterLine (toMM state <$> a){MacroDefinition.centerLineRotation = MacroDefinition.centerLineRotation a}
+            MacroDefinition.CenterLine (inMM <$> a){MacroDefinition.centerLineRotation = MacroDefinition.centerLineRotation a}
           MacroDefinition.Outline a ->
-            MacroDefinition.Outline (toMM state <$> a){MacroDefinition.outlineRotation = MacroDefinition.outlineRotation a}
+            MacroDefinition.Outline (inMM <$> a){MacroDefinition.outlineRotation = MacroDefinition.outlineRotation a}
           MacroDefinition.Polygon a ->
-            MacroDefinition.Polygon (toMM state <$> a){MacroDefinition.polygonRotation = MacroDefinition.polygonRotation a}
+            MacroDefinition.Polygon (inMM <$> a){MacroDefinition.polygonRotation = MacroDefinition.polygonRotation a}
           MacroDefinition.Moire a ->
-            MacroDefinition.Moire (toMM state <$> a){MacroDefinition.moireRotation = MacroDefinition.moireRotation a}
+            MacroDefinition.Moire (inMM <$> a){MacroDefinition.moireRotation = MacroDefinition.moireRotation a}
           MacroDefinition.Thermal a ->
-            MacroDefinition.Thermal (toMM state <$> a){MacroDefinition.thermalRotation = MacroDefinition.thermalRotation a}
+            MacroDefinition.Thermal (inMM <$> a){MacroDefinition.thermalRotation = MacroDefinition.thermalRotation a}
+          where
+            inMM = inMillimetres unit
 
-        evalExpresion :: HasCallStack => MacroDefinition.Modifier -> State (IntMap.IntMap Double) Double
+        evalExpresion :: MacroDefinition.Modifier -> State (IntMap.IntMap Double) Double
         evalExpresion = \case
           MacroDefinition.Decimal a ->
             pure a
           MacroDefinition.VariableReference i ->
-            gets (fromMaybe (error $ "Variable " ++ show i ++ " not found for macro " ++ name') . IntMap.lookup i)
+            -- the specification makes an undefined variable 0, section 4.5.4.3
+            gets (fromMaybe 0 . IntMap.lookup i)
           MacroDefinition.Parentheses a ->
             evalExpresion a
           MacroDefinition.UnaryPlus a ->
@@ -730,29 +761,18 @@ lookupEvalMacroInMM state name arguments = catMaybes $ evalState (traverse go co
 
 
 currentAperture ::
-  HasCallStack =>
   GraphicsState.GraphicsState m ->
-  ApertureEntry.ApertureEntry
-currentAperture state =
-  let
-    DCodeNumber.DCodeNumber aperture =
-      fromMaybe
-        (error "No current aperture selected")
-        (getLast (GraphicsState.currentAperture state))
-   in
-    fromMaybe
-      (error ("No definition for aperture D" <> show aperture))
-      (IntMap.lookup aperture (GraphicsState.apertureDictionary state))
+  Either EvaluationFailure (DCodeNumber.DCodeNumber, ApertureEntry.ApertureEntry)
+currentAperture state = do
+  code@(DCodeNumber.DCodeNumber aperture) <-
+    maybe (Left NoApertureSelected) pure (getLast (GraphicsState.currentAperture state))
+  entry <- maybe (Left (ApertureNotDefined code)) pure (IntMap.lookup aperture (GraphicsState.apertureDictionary state))
+  pure (code, entry)
 
 
-currentPolarity ::
-  HasCallStack =>
-  GraphicsState.GraphicsState m ->
-  Polarity.Polarity
+currentPolarity :: GraphicsState.GraphicsState m -> Polarity.Polarity
 currentPolarity state =
-  fromMaybe
-    (error "Polarity not set")
-    (getLast (GraphicsState.polarity state))
+  fromMaybe Polarity.Dark (getLast (GraphicsState.polarity state))
 
 
 currentInterpolationMode ::

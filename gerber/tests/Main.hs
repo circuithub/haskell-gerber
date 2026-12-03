@@ -10,6 +10,7 @@ import System.Directory (doesDirectoryExist, setCurrentDirectory)
 
 -- gerber
 import qualified Gerber.Evaluate.GraphicsState.StackStream.Tests
+import qualified Gerber.Evaluate.Tests
 import qualified Gerber.Grammar.Tests
 
 -- tasty
@@ -43,4 +44,5 @@ tests =
     "gerber tests"
     [ Gerber.Grammar.Tests.tests
     , Gerber.Evaluate.GraphicsState.StackStream.Tests.tests
+    , Gerber.Evaluate.Tests.tests
     ]

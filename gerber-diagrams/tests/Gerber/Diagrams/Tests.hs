@@ -12,7 +12,7 @@ import qualified Diagrams.Prelude as Diagrams
 import qualified Control.Foldl as L
 
 -- gerber
-import Gerber.Evaluate (evaluate)
+import Gerber.Evaluate (describeEvaluationError, evaluate)
 import Gerber.Grammar (parseGerber)
 
 -- gerber-diagrams
@@ -28,6 +28,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.Golden (goldenVsFileDiff)
 
 -- text
+import qualified Data.Text as Text
 import qualified Data.Text.IO as Text
 
 
@@ -79,6 +80,6 @@ tests =
           where
             filepath = "test-data/" ++ example ++ ".gbr"
             onFailure = fail . errorBundlePretty
-            onSuccess = Diagrams.Backend.Cairo.renderCairo testPath (Diagrams.mkWidth 1200) . drawDiagram
+            onSuccess = either (fail . Text.unpack . describeEvaluationError) render . L.fold (evaluate gerberToDiagram)
               where
-                drawDiagram = Diagrams.bg Diagrams.white . Diagrams.frame 1.1 . L.fold (evaluate gerberToDiagram)
+                render = Diagrams.Backend.Cairo.renderCairo testPath (Diagrams.mkWidth 1200) . Diagrams.bg Diagrams.white . Diagrams.frame 1.1

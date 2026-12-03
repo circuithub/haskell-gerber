@@ -18,7 +18,7 @@ library
     , base              >=4.17 && <4.23
     , diagrams-contrib  >=1.4  && <1.5
     , diagrams-lib      >=1.4  && <1.7
-    , gerber            >=0.7  && <0.8
+    , gerber            >=0.8  && <0.9
     , linear            >=1.22 && <1.24
 
   hs-source-dirs:   lib

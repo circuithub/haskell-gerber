@@ -26,6 +26,7 @@ import qualified Options.Applicative as OptParse
 import RIO
 
 -- text
+import qualified Data.Text as Text
 import qualified Data.Text.IO as StrictText
 
 
@@ -72,7 +73,7 @@ cliOptionsParser = do
 
 mainWith :: CLIOptions -> IO ()
 mainWith CLIOptions{..} = do
-  gerbers <-
+  diagrams <-
     fmap
       catMaybes
       ( traverse
@@ -91,16 +92,18 @@ mainWith CLIOptions{..} = do
                       putStrLn ("Could not parse '" <> path <> "':")
                       putStrLn (displayException e)
                       return Nothing
-                    Right ok ->
-                      return (Just ok)
+                    Right commands ->
+                      case L.fold (Gerber.evaluate gerberToDiagram) commands of
+                        Left e -> do
+                          putStrLn ("Could not evaluate '" <> path <> "': " <> Text.unpack (Gerber.describeEvaluationError e))
+                          return Nothing
+                        Right diagram ->
+                          return (Just diagram)
           )
           gerberFilePaths
       )
 
   let
-    diagrams =
-      map (L.fold (Gerber.evaluate gerberToDiagram)) gerbers
-
     d =
       mconcat
         ( zipWith
